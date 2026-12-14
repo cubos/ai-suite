@@ -4,6 +4,7 @@ import { File } from "./file.js";
 import {
   type LangfuseOptions,
   loadTracing,
+  type ModelParameters,
   type ResolvedLangfuseOptions,
   resolveLangfuseOptions,
   startGenerationTrace,
@@ -28,6 +29,28 @@ import { splitProviderModel } from "./utils.js";
 export type { StreamChunk, StreamErrorChunk, StreamResult } from "./types/stream.js";
 
 dotenv.config();
+
+function chatModelParameters(options: ChatOptions): ModelParameters {
+  const parameters: ModelParameters = { response_format: options.responseFormat };
+  if (options.reasoning) {
+    parameters.reasoning_effort = options.reasoning.effort;
+  } else if (options.temperature !== undefined) {
+    parameters.temperature = options.temperature;
+  }
+  if (options.maxOutputTokens !== undefined) {
+    parameters.max_output_tokens = options.maxOutputTokens;
+  }
+  if (options.thinking?.level !== undefined) {
+    parameters.thinking_level = options.thinking.level;
+  }
+  if (options.thinking?.budget !== undefined) {
+    parameters.thinking_budget = options.thinking.budget;
+  }
+  if (options.serviceTier !== undefined) {
+    parameters.service_tier = options.serviceTier;
+  }
+  return parameters;
+}
 
 export class AISuite<S extends string = string> {
   private openaiKey: string;
@@ -190,6 +213,7 @@ export class AISuite<S extends string = string> {
           },
           model: provider.split("/")[1],
           input: messages,
+          modelParameters: chatModelParameters(opts),
           metadata: options?.metadata,
         },
         p,
@@ -207,6 +231,7 @@ export class AISuite<S extends string = string> {
         },
         model: splitProviderModel(provider).model,
         input: messages,
+        modelParameters: chatModelParameters(opts),
       },
       p,
       start,
@@ -252,7 +277,7 @@ export class AISuite<S extends string = string> {
 
   private async resultWhithObservation<R extends ResultBase>(
     func: () => Promise<R>,
-    langfuseOptions: { langfuseData: LangfuseData; model: string; input: unknown },
+    langfuseOptions: { langfuseData: LangfuseData; model: string; input: unknown; modelParameters?: ModelParameters },
     provider: OpenAIProvider | AnthropicProvider | GeminiProvider,
     start: number,
   ): Promise<(R & ResponseBase) | (ErrorAISuite & ResponseBase)> {
@@ -285,7 +310,13 @@ export class AISuite<S extends string = string> {
 
   private async *streamWithObservation(
     genFactory: () => AsyncGenerator<StreamChunk>,
-    langfuseOptions: { langfuseData: LangfuseData; model: string; input: unknown; metadata?: Record<string, unknown> },
+    langfuseOptions: {
+      langfuseData: LangfuseData;
+      model: string;
+      input: unknown;
+      modelParameters?: ModelParameters;
+      metadata?: Record<string, unknown>;
+    },
     provider: OpenAIProvider | AnthropicProvider | GeminiProvider,
     start: number,
   ): AsyncGenerator<StreamResult> {
