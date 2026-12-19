@@ -1,5 +1,6 @@
 import type { LangfuseGeneration } from "@langfuse/tracing";
-import type { LangfuseData, LangfusePromptReference } from "./providers/types/optionsBase.js";
+import type { SpanContext } from "@opentelemetry/api";
+import type { LangfuseData, LangfuseParentReference, LangfusePromptReference } from "./providers/types/optionsBase.js";
 
 type TracingModule = typeof import("@langfuse/tracing");
 
@@ -11,16 +12,22 @@ export interface ResolvedLangfuseOptions {
   maxStringChars: number;
 }
 
+export type ModelParameters = Record<string, string | number>;
+
 export interface GenerationTraceStart {
   langfuseData: LangfuseData;
   model: string;
   input: unknown;
+  modelParameters?: ModelParameters;
 }
 
 export interface TraceUsage {
   input_tokens?: number;
   output_tokens?: number;
   total_tokens?: number;
+  cached_tokens?: number;
+  reasoning_tokens?: number;
+  thoughts_tokens?: number;
 }
 
 export interface GenerationTrace {
@@ -37,6 +44,9 @@ const MAX_PROMPT_NAME_LENGTH = 500;
 const MAX_ENVIRONMENT_LENGTH = 40;
 const MAX_DEPTH = 10;
 const VALID_ENVIRONMENT = /^(?!langfuse)[a-z0-9_-]+$/;
+const VALID_TRACE_ID = /^(?!0+$)[0-9a-f]{32}$/;
+const VALID_SPAN_ID = /^(?!0+$)[0-9a-f]{16}$/;
+const SAMPLED_TRACE_FLAGS = 1;
 
 const noopTrace: GenerationTrace = {
   succeed: () => undefined,
@@ -126,6 +136,39 @@ function validPrompt(prompt: LangfuseData["prompt"]): Required<LangfusePromptRef
   return { name: prompt.name, version: prompt.version, isFallback: prompt.isFallback === true };
 }
 
+function validParent(parent: LangfuseParentReference | undefined): SpanContext | undefined {
+  if (!parent || typeof parent.traceId !== "string" || typeof parent.spanId !== "string") {
+    return undefined;
+  }
+  if (!VALID_TRACE_ID.test(parent.traceId) || !VALID_SPAN_ID.test(parent.spanId)) {
+    return undefined;
+  }
+  return { traceId: parent.traceId, spanId: parent.spanId, traceFlags: SAMPLED_TRACE_FLAGS };
+}
+
+function validModelParameters(parameters: ModelParameters | undefined): ModelParameters | undefined {
+  if (!parameters) {
+    return undefined;
+  }
+  const entries = Object.entries(parameters).filter(
+    ([, value]) => typeof value === "string" || (typeof value === "number" && Number.isFinite(value)),
+  );
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+}
+
+function usageBreakdown(usage: TraceUsage | undefined): Record<string, number> | undefined {
+  const breakdown = {
+    cached_tokens: usage?.cached_tokens ?? 0,
+    reasoning_tokens: usage?.reasoning_tokens ?? 0,
+    thoughts_tokens: usage?.thoughts_tokens ?? 0,
+  };
+  return Object.values(breakdown).some(value => value > 0) ? breakdown : undefined;
+}
+
+function environmentAttribute(tracing: TracingModule, langfuseData: LangfuseData): Record<string, string> {
+  return { [tracing.LangfuseOtelSpanAttributes.ENVIRONMENT]: validEnvironment(langfuseData.environment) };
+}
+
 function traceAttributes(
   tracing: TracingModule,
   name: string,
@@ -163,12 +206,25 @@ export async function startGenerationTrace(
   let generation: LangfuseGeneration;
   try {
     const prompt = validPrompt(langfuseData.prompt);
+    const parentSpanContext = validParent(langfuseData.parent);
+    const modelParameters = validModelParameters(params.modelParameters);
+    const metadata = langfuseData.metadata
+      ? (capLargeStrings(langfuseData.metadata, maxStringChars) as Record<string, unknown>)
+      : undefined;
     generation = tracing.startObservation(
       name,
-      { model, input: capLargeStrings(input, maxStringChars), prompt },
-      { asType: "generation" },
+      {
+        model,
+        input: capLargeStrings(input, maxStringChars),
+        prompt,
+        ...(modelParameters ? { modelParameters } : {}),
+        ...(metadata ? { metadata } : {}),
+      },
+      parentSpanContext ? { asType: "generation", parentSpanContext } : { asType: "generation" },
     );
-    generation.otelSpan.setAttributes(traceAttributes(tracing, name, langfuseData));
+    generation.otelSpan.setAttributes(
+      parentSpanContext ? environmentAttribute(tracing, langfuseData) : traceAttributes(tracing, name, langfuseData),
+    );
   } catch {
     return noopTrace;
   }
@@ -176,6 +232,7 @@ export async function startGenerationTrace(
   return {
     succeed(output, usage) {
       withoutBreakingTheCall(() => {
+        const breakdown = usageBreakdown(usage);
         generation.update({
           output: capLargeStrings(output, maxStringChars),
           usageDetails: {
@@ -183,6 +240,7 @@ export async function startGenerationTrace(
             output: usage?.output_tokens ?? 0,
             total: usage?.total_tokens ?? 0,
           },
+          ...(breakdown ? { metadata: { usage_breakdown: breakdown } } : {}),
         });
         generation.end();
       });

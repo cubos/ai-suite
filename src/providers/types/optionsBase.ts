@@ -31,6 +31,18 @@ export interface LangfusePromptReference {
   isFallback?: boolean;
 }
 
+export interface LangfuseParentReference {
+  /**
+   * Trace id of the open parent observation: 32 lowercase hex characters
+   */
+  traceId: string;
+
+  /**
+   * Span id of the open parent observation: 16 lowercase hex characters
+   */
+  spanId: string;
+}
+
 export interface LangfuseData {
   userId?: string;
   environment?: string;
@@ -42,4 +54,15 @@ export interface LangfuseData {
    * Links the generation to a prompt version of Langfuse Prompt Management
    */
   prompt?: LangfusePromptReference;
+
+  /**
+   * Nests the generation under an observation the caller already opened. The parent owns the trace then,
+   * so the generation sets no trace name, tags, session or user of its own
+   */
+  parent?: LangfuseParentReference;
+
+  /**
+   * Extra data stored on the generation, one Langfuse metadata key per entry
+   */
+  metadata?: Record<string, unknown>;
 }

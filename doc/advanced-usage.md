@@ -276,13 +276,44 @@ const response = await aiSuite.createChatCompletion('openai/gpt-4o', messages, {
 
 The link is recorded as the `langfuse.observation.prompt.name` and `langfuse.observation.prompt.version` attributes of the generation. A reference with an empty name, a version that is not a positive integer, or `isFallback: true` is ignored and the call is traced without the link.
 
+### Nesting Calls Under a Flow
+
+A flow that makes several calls can open its own observation and pass its ids as `parent`. Each generation then lands inside that trace instead of starting one of its own:
+
+```typescript
+import { startObservation } from '@langfuse/tracing';
+
+const flow = startObservation('meeting.intelligence');
+const { traceId, spanId } = flow.otelSpan.spanContext();
+
+await aiSuite.createChatCompletion('openai/gpt-4o', messages, {
+  metadata: {
+    langFuse: {
+      name: 'objections.extract',
+      environment: 'production',
+      parent: { traceId, spanId }
+    }
+  }
+});
+
+flow.end();
+```
+
+With a parent the generation sets only its environment: the trace name, tags, session and user belong to the parent, which sets them once. A `traceId` that is not 32 lowercase hex characters or a `spanId` that is not 16 is ignored, and the call is traced as its own trace.
+
+### Extra Generation Metadata
+
+`metadata.langFuse.metadata` is stored on the generation, one Langfuse metadata key per entry, with the same `maxStringChars` cap as the input.
+
 ### What Gets Tracked
 
 When Langfuse is integrated, AI-Suite automatically tracks:
 - Model used for each request
+- Model parameters of chat calls: `response_format`, `temperature` (or `reasoning_effort` when reasoning is set), `max_output_tokens`, `thinking_level`, `thinking_budget` and `service_tier`
 - Input messages
 - Output responses
 - Token usage (input, output, total)
+- Cached, reasoning and thinking tokens, as the `usage_breakdown` metadata key when any of them is above zero
 - Trace name, tags, session, user and environment (from `metadata.langFuse`, with the environment defaulting to `default`)
 - Success/failure status (a failed call is marked with level `ERROR`)
 

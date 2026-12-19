@@ -1,5 +1,5 @@
 import { LangfuseSpanProcessor } from "@langfuse/otel";
-import { setLangfuseTracerProvider } from "@langfuse/tracing";
+import { setLangfuseTracerProvider, startObservation } from "@langfuse/tracing";
 import { BasicTracerProvider, InMemorySpanExporter, type ReadableSpan } from "@opentelemetry/sdk-trace-base";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { AISuite } from "../../src/index.js";
@@ -291,6 +291,175 @@ describe("Langfuse tracing through OpenTelemetry", () => {
     const [message] = parsed(span, "langfuse.observation.input") as Array<Record<string, unknown>>;
     expect(message.file).toBe("[binary: 5000 bytes]");
     expect(message.meta).toEqual({ note: "ok", self: "[max depth]" });
+  });
+
+  it("records the model parameters the call was made with", async () => {
+    vi.spyOn(OpenAIProvider.prototype, "createChatCompletion").mockResolvedValue(successResult);
+    const suite = new AISuite({ openaiKey: "fake" }, { langFuse: true });
+
+    await suite.createChatCompletion("openai/gpt-4o-mini", messages, {
+      temperature: 0.2,
+      maxOutputTokens: 500,
+      thinking: { level: "low" },
+    });
+
+    const [span] = await exportedSpans();
+    expect(parsed(span, "langfuse.observation.model.parameters")).toEqual({
+      response_format: "text",
+      temperature: 0.2,
+      max_output_tokens: 500,
+      thinking_level: "low",
+    });
+  });
+
+  it("records the reasoning effort instead of the temperature the provider ignores", async () => {
+    vi.spyOn(OpenAIProvider.prototype, "createChatCompletion").mockResolvedValue(successResult);
+    const suite = new AISuite({ openaiKey: "fake" }, { langFuse: true });
+
+    await suite.createChatCompletion("openai/gpt-4o-mini", messages, { reasoning: { effort: "high" } });
+
+    const [span] = await exportedSpans();
+    expect(parsed(span, "langfuse.observation.model.parameters")).toEqual({
+      response_format: "text",
+      reasoning_effort: "high",
+    });
+  });
+
+  it("stores the caller metadata and the cached and thinking tokens as generation metadata", async () => {
+    const withBreakdown = {
+      ...(successResult as object),
+      usage: {
+        input_tokens: 3,
+        output_tokens: 5,
+        total_tokens: 8,
+        cached_tokens: 2,
+        reasoning_tokens: 0,
+        thoughts_tokens: 4,
+      },
+    } as never;
+    vi.spyOn(OpenAIProvider.prototype, "createChatCompletion").mockResolvedValue(withBreakdown);
+    const suite = new AISuite({ openaiKey: "fake" }, { langFuse: true });
+
+    await suite.createChatCompletion("openai/gpt-4o-mini", messages, {
+      metadata: { langFuse: { metadata: { step: "extract", itemCount: 6 } } },
+    });
+
+    const [span] = await exportedSpans();
+    expect(parsed(span, "langfuse.observation.usage_details")).toEqual({ input: 3, output: 5, total: 8 });
+    expect(parsed(span, "langfuse.observation.metadata.step")).toBe("extract");
+    expect(parsed(span, "langfuse.observation.metadata.itemCount")).toBe(6);
+    expect(parsed(span, "langfuse.observation.metadata.usage_breakdown")).toEqual({
+      cached_tokens: 2,
+      reasoning_tokens: 0,
+      thoughts_tokens: 4,
+    });
+  });
+
+  it("writes no usage breakdown when the provider reports no cached or thinking tokens", async () => {
+    vi.spyOn(OpenAIProvider.prototype, "createChatCompletion").mockResolvedValue(successResult);
+    const suite = new AISuite({ openaiKey: "fake" }, { langFuse: true });
+
+    await suite.createChatCompletion("openai/gpt-4o-mini", messages);
+
+    const [span] = await exportedSpans();
+    expect(span.attributes["langfuse.observation.metadata.usage_breakdown"]).toBeUndefined();
+  });
+
+  it("nests the generation under an open parent and leaves the trace attributes to it", async () => {
+    vi.spyOn(OpenAIProvider.prototype, "createChatCompletion").mockResolvedValue(successResult);
+    const suite = new AISuite({ openaiKey: "fake" }, { langFuse: true });
+    const flow = startObservation("meeting.intelligence");
+    const { traceId, spanId } = flow.otelSpan.spanContext();
+
+    await suite.createChatCompletion("openai/gpt-4o-mini", messages, {
+      metadata: {
+        langFuse: {
+          name: "objections.extract",
+          tags: ["chat", "INTELLIGENCE_EXTRACT_OBJECTION"],
+          sessionId: "meeting-1",
+          userId: "org-1",
+          environment: "prod",
+          parent: { traceId, spanId },
+        },
+      },
+    });
+    flow.end();
+
+    const spans = await exportedSpans();
+    const generation = spans.find(span => span.name === "objections.extract");
+    expect(generation?.spanContext().traceId).toBe(traceId);
+    expect(generation?.parentSpanContext?.spanId).toBe(spanId);
+    expect(generation?.attributes["langfuse.observation.type"]).toBe("generation");
+    expect(generation?.attributes["langfuse.environment"]).toBe("prod");
+    expect(generation?.attributes["langfuse.trace.name"]).toBeUndefined();
+    expect(generation?.attributes["langfuse.trace.tags"]).toBeUndefined();
+    expect(generation?.attributes["session.id"]).toBeUndefined();
+    expect(generation?.attributes["user.id"]).toBeUndefined();
+  });
+
+  it("nests a stream under an open parent too", async () => {
+    async function* stream(): AsyncGenerator<StreamChunk> {
+      yield {
+        id: "s",
+        created: 1,
+        object: "chat.completion",
+        model: "gpt-4o-mini",
+        delta: "ok",
+        content: "ok",
+        done: true,
+        usage: {
+          input_tokens: 1,
+          output_tokens: 1,
+          total_tokens: 2,
+          cached_tokens: 0,
+          reasoning_tokens: 0,
+          thoughts_tokens: 0,
+        },
+      };
+    }
+    vi.spyOn(OpenAIProvider.prototype, "createChatCompletion").mockReturnValue(stream() as never);
+    const suite = new AISuite({ openaiKey: "fake" }, { langFuse: true });
+    const flow = startObservation("ask-quipu");
+    const { traceId, spanId } = flow.otelSpan.spanContext();
+
+    for await (const _chunk of await suite.createChatCompletion("openai/gpt-4o-mini", messages, {
+      stream: true,
+      metadata: { langFuse: { name: "ask-quipu.answer", parent: { traceId, spanId } } },
+    })) {
+      // consume
+    }
+    flow.end();
+
+    const spans = await exportedSpans();
+    const generation = spans.find(span => span.name === "ask-quipu.answer");
+    expect(generation?.parentSpanContext?.spanId).toBe(spanId);
+    expect(generation?.attributes["langfuse.trace.name"]).toBeUndefined();
+  });
+
+  it("ignores a malformed parent and traces the call as its own trace, as before", async () => {
+    vi.spyOn(OpenAIProvider.prototype, "createChatCompletion").mockResolvedValue(successResult);
+    const suite = new AISuite({ openaiKey: "fake" }, { langFuse: true });
+    const malformed = [
+      { traceId: "abc", spanId: "1234567890abcdef" },
+      { traceId: "0".repeat(32), spanId: "1234567890abcdef" },
+      { traceId: "a".repeat(32), spanId: "XYZ" },
+      { traceId: "A".repeat(32), spanId: "1234567890abcdef" },
+      { traceId: 1, spanId: 2 },
+    ];
+
+    for (const parent of malformed) {
+      const result = await suite.createChatCompletion("openai/gpt-4o-mini", messages, {
+        metadata: { langFuse: { name: "EXTRACT", parent: parent as never } },
+      });
+      expect(result.success).toBe(true);
+    }
+
+    const spans = await exportedSpans();
+    expect(spans).toHaveLength(malformed.length);
+    for (const span of spans) {
+      expect(span.parentSpanContext).toBeUndefined();
+      expect(span.attributes["langfuse.trace.name"]).toBe("EXTRACT");
+    }
   });
 
   it("exports nothing when langFuse is not enabled", async () => {
